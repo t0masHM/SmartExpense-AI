@@ -47,10 +47,6 @@ export default function Dashboard() {
           <span className="muted">Confianza OCR</span>
           <b>{pct(stats?.avg_confidence)}</b>
         </article>
-        <article className="stat">
-          <span className="muted">Daño medio</span>
-          <b>{pct(stats?.avg_damage)}</b>
-        </article>
       </section>
       <div className="card">
         <h3 style={{ marginTop: 0 }}>Últimos documentos</h3>

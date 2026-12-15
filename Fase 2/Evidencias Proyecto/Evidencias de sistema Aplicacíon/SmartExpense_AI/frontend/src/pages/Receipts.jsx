@@ -7,7 +7,7 @@ export default function Receipts() {
   const [q, setQ] = useState("");
   const [status, setStatus] = useState("");
 
-  async function load(query = q, st = status) {
+  async function load(query, st) {
     const params = new URLSearchParams();
     if (query) params.set("q", query);
     if (st) params.set("status", st);
@@ -16,11 +16,10 @@ export default function Receipts() {
   }
 
   useEffect(() => {
-    load();
-    const t = setInterval(load, 4000);
+    load(q, status);
+    const t = setInterval(() => load(q, status), 4000);
     return () => clearInterval(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [q, status]);
 
   return (
     <>
@@ -39,7 +38,6 @@ export default function Receipts() {
           <option value="done">done</option>
           <option value="failed">failed</option>
         </select>
-        <button className="btn ghost" onClick={() => load()}>Filtrar</button>
       </div>
       <div className="table-wrap">
         <table>

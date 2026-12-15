@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { api, getToken, money, pct } from "../api";
 
-function AuthImage({ receiptId, kind, alt }) {
+function AuthImage({ receiptId, kind, alt, className }) {
   const [src, setSrc] = useState("");
   useEffect(() => {
     let url;
@@ -21,7 +21,7 @@ function AuthImage({ receiptId, kind, alt }) {
     };
   }, [receiptId, kind]);
   if (!src) return <div className="muted">Sin imagen</div>;
-  return <img src={src} alt={alt} />;
+  return <img className={className} src={src} alt={alt} />;
 }
 
 export default function ReceiptDetail() {
@@ -201,7 +201,13 @@ export default function ReceiptDetail() {
         </div>
         <div>
           <small className="muted">Máscara de daño</small>
-          {rec.has_mask ? <AuthImage receiptId={id} kind="mask" alt="máscara" /> : <p className="muted">En proceso…</p>}
+          {rec.has_mask ? (
+            <AuthImage
+              receiptId={id}
+              kind="mask"
+              alt="Comprobante en alto contraste con las zonas dañadas resaltadas en rojo"
+            />
+          ) : <p className="muted">En proceso…</p>}
         </div>
       </div>
 

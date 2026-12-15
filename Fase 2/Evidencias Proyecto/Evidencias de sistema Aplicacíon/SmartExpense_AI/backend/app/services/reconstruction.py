@@ -29,20 +29,50 @@ def build_damage_mask(gray: np.ndarray) -> tuple[np.ndarray, list[str]]:
     h, w = gray.shape
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
 
-    # Manchas oscuras / tinta corrida
-    dark = cv2.threshold(blur, 55, 255, cv2.THRESH_BINARY_INV)[1]
-    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=1)
+    # A black-hat emphasizes dark spots relative to their surroundings, rather
+    # than marking every dark printed character as damage.
+    kernel_size = min(41, max(15, (min(h, w) // 20) | 1))
+    dark_kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (kernel_size, kernel_size)
+    )
+    dark_response = cv2.morphologyEx(blur, cv2.MORPH_BLACKHAT, dark_kernel)
+    dark = cv2.threshold(dark_response, 35, 255, cv2.THRESH_BINARY)[1]
+    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
 
-    # Zonas quemadas o sobreexpuestas
-    bright = cv2.threshold(blur, 245, 255, cv2.THRESH_BINARY)[1]
+    labels_count, labels, stats, _ = cv2.connectedComponentsWithStats(dark)
+    dark_regions = np.zeros_like(gray)
+    min_area = max(25, int(gray.size * 0.0002))
+    for label in range(1, labels_count):
+        x, y, component_w, component_h, area = stats[label]
+        aspect_ratio = max(component_w / component_h, component_h / component_w)
+        if area >= min_area and aspect_ratio <= 4:
+            component = labels[y : y + component_h, x : x + component_w] == label
+            region = dark_regions[y : y + component_h, x : x + component_w]
+            region[component] = 255
+
+    # Ignore ordinary white paper; only retain small, isolated clipped regions.
+    bright = cv2.threshold(blur, 252, 255, cv2.THRESH_BINARY)[1]
+    labels_count, labels, stats, _ = cv2.connectedComponentsWithStats(bright)
+    bright_regions = np.zeros_like(gray)
+    max_bright_area = int(gray.size * 0.02)
+    for label in range(1, labels_count):
+        x, y, component_w, component_h, area = stats[label]
+        touches_edge = x == 0 or y == 0 or x + component_w == w or y + component_h == h
+        if not touches_edge and area <= max_bright_area:
+            component = labels[y : y + component_h, x : x + component_w] == label
+            region = bright_regions[y : y + component_h, x : x + component_w]
+            region[component] = 255
 
     # Bordes rotos / arrugas (gradiente alto anómalo en bloques)
     mag = cv2.Sobel(blur, cv2.CV_32F, 1, 1, ksize=3)
     mag = cv2.convertScaleAbs(mag)
     wrinkles = cv2.threshold(mag, 90, 255, cv2.THRESH_BINARY)[1]
     wrinkles = cv2.dilate(wrinkles, np.ones((2, 2), np.uint8), iterations=1)
+    printed_ink = cv2.threshold(blur, 100, 255, cv2.THRESH_BINARY_INV)[1]
+    printed_ink = cv2.dilate(printed_ink, np.ones((7, 7), np.uint8), iterations=1)
+    wrinkles = cv2.bitwise_and(wrinkles, cv2.bitwise_not(printed_ink))
 
-    mask = cv2.bitwise_or(dark, bright)
+    mask = cv2.bitwise_or(dark_regions, bright_regions)
     mask = cv2.bitwise_or(mask, wrinkles)
 
     # Recortes en márgenes (papel rasgado)
@@ -70,20 +100,35 @@ def build_damage_mask(gray: np.ndarray) -> tuple[np.ndarray, list[str]]:
     return mask, notes
 
 
-def deskew(gray: np.ndarray) -> np.ndarray:
+def _deskew_angle(gray: np.ndarray) -> float:
     coords = np.column_stack(np.where(gray < 200))
     if len(coords) < 50:
-        return gray
+        return 0
     angle = cv2.minAreaRect(coords)[-1]
     if angle < -45:
         angle = -(90 + angle)
     else:
         angle = -angle
     if abs(angle) < 0.4 or abs(angle) > 20:
+        return 0
+    return angle
+
+
+def deskew(
+    gray: np.ndarray,
+    angle: float | None = None,
+    interpolation: int = cv2.INTER_CUBIC,
+    border_value: int = 255,
+) -> np.ndarray:
+    if angle is None:
+        angle = _deskew_angle(gray)
+    if angle == 0:
         return gray
     h, w = gray.shape
     matrix = cv2.getRotationMatrix2D((w // 2, h // 2), angle, 1.0)
-    return cv2.warpAffine(gray, matrix, (w, h), flags=cv2.INTER_CUBIC, borderValue=255)
+    return cv2.warpAffine(
+        gray, matrix, (w, h), flags=interpolation, borderValue=border_value
+    )
 
 
 def restore_image(image: np.ndarray) -> RestorationResult:
@@ -94,7 +139,11 @@ def restore_image(image: np.ndarray) -> RestorationResult:
     if np.count_nonzero(mask) > 20:
         restored = cv2.inpaint(gray, mask, 3, cv2.INPAINT_TELEA)
         notes.append("inpaint Telea sobre píxeles dañados")
-    restored = deskew(restored)
+    angle = _deskew_angle(restored)
+    restored = deskew(restored, angle)
+    aligned_mask = deskew(
+        mask, angle, interpolation=cv2.INTER_NEAREST, border_value=0
+    )
     blur_var = estimate_blur(restored)
     if blur_var < 90:
         kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]])
@@ -106,5 +155,10 @@ def restore_image(image: np.ndarray) -> RestorationResult:
     )
     damage_score = round(min(1.0, float(np.count_nonzero(mask)) / (mask.size * 0.25)), 3)
     color = cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
-    mask_bgr = cv2.applyColorMap(mask, cv2.COLORMAP_HOT)
-    return RestorationResult(restored=color, mask=mask_bgr, damage_score=damage_score, notes=notes)
+    mask_view = cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
+    highlight = np.zeros_like(mask_view)
+    highlight[:] = (40, 70, 235)
+    blended = cv2.addWeighted(mask_view, 0.45, highlight, 0.55, 0)
+    marked = cv2.dilate(aligned_mask, np.ones((3, 3), np.uint8)) > 0
+    mask_view[marked] = blended[marked]
+    return RestorationResult(restored=color, mask=mask_view, damage_score=damage_score, notes=notes)
