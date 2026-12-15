@@ -1,93 +1,65 @@
-from __future__ import annotations
-
-from datetime import datetime
 from pathlib import Path
-from uuid import uuid4
 
-import cv2
-import numpy as np
-from sqlalchemy.orm import Session
-
-from app.config import get_settings
-from app.models import Receipt
-from app.services.char_model import ensure_model
-from app.services.ocr import run_ocr
-from app.services.parser import parse_chilean_receipt
-from app.services.reconstruction import restore_image
-
-ALLOWED = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp"}
+from app.services.boleta_parser import parse_boleta
+from app.services.digit_model import load_or_train
+from app.services.imaging import read_image, restore_document, write_image
+from app.services.infer import refine_words
+from app.services.ocr_engine import extract_words, group_lines
+from app.services.pdf_builder import build_pdf
 
 
-def _user_dir(user_id: int) -> Path:
-    path = Path(get_settings().upload_dir) / str(user_id)
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+def _confidence(words: list[dict], damage_ratio: float) -> float:
+    if not words:
+        return 0.0
+    mean = sum(word["conf"] for word in words) / len(words) / 100
+    inferred = sum(1 for word in words if word.get("inferred"))
+    score = mean - min(0.35, damage_ratio * 1.6) - min(0.2, inferred * 0.03)
+    return round(max(0.0, min(1.0, score)), 4)
 
 
-def save_upload(user_id: int, filename: str, data: bytes) -> Path:
-    ext = Path(filename).suffix.lower()
-    if ext not in ALLOWED:
-        raise ValueError("Formato no soportado. Use JPG, PNG, WEBP o TIFF.")
-    dest = _user_dir(user_id) / f"{uuid4().hex}{ext}"
-    dest.write_bytes(data)
-    return dest
+def process_receipt(source_path: str, work_id: str, upload_dir: str, model_path: str) -> dict:
+    folder = Path(upload_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    original = read_image(source_path)
+    restored = restore_document(original)
+    model = load_or_train(model_path)
+    words = refine_words(restored["ocr_gray"], restored["mask"], extract_words(restored["ocr_gray"]), model)
+    lines = group_lines(words)
+    parsed = parse_boleta(lines)
+    confidence = _confidence(words, restored["damage_ratio"])
 
-
-def process_receipt(db: Session, receipt: Receipt) -> Receipt:
-    receipt.status = "processing"
-    db.commit()
-    try:
-        ensure_model()
-        payload = Path(receipt.stored_path).read_bytes()
-        image = cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
-        if image is None:
-            raise ValueError("No se pudo leer la imagen")
-
-        restoration = restore_image(image)
-        stem = Path(receipt.stored_path).stem
-        folder = Path(receipt.stored_path).parent
-        restored_path = folder / f"{stem}_restored.png"
-        mask_path = folder / f"{stem}_mask.png"
-        cv2.imwrite(str(restored_path), restoration.restored)
-        cv2.imwrite(str(mask_path), restoration.mask)
-
-        ocr = run_ocr(restoration.restored)
-        parsed = parse_chilean_receipt(ocr.text)
-
-        notes = list(restoration.notes)
-        notes.extend(parsed.get("parse_notes") or [])
-        if ocr.reconstructed_chars:
-            notes.append(f"{ocr.reconstructed_chars} caracteres reconstruidos por el modelo HOG+RF")
-
-        receipt.restored_path = str(restored_path)
-        receipt.mask_path = str(mask_path)
-        receipt.raw_text = ocr.text
-        receipt.confidence = ocr.mean_confidence
-        receipt.damage_score = restoration.damage_score
-        receipt.document_type = parsed.get("document_type")
-        receipt.merchant = parsed.get("merchant")
-        receipt.rut_emisor = parsed.get("rut_emisor")
-        receipt.rut_receptor = parsed.get("rut_receptor")
-        receipt.folio = parsed.get("folio")
-        receipt.issued_at = parsed.get("issued_at")
-        receipt.net_amount = parsed.get("net_amount")
-        receipt.tax_amount = parsed.get("tax_amount")
-        receipt.total_amount = parsed.get("total_amount")
-        receipt.reconstruction_notes = " · ".join(notes) if notes else None
-        receipt.extracted_json = {
-            "ocr_confidence": ocr.mean_confidence,
-            "reconstructed_chars": ocr.reconstructed_chars,
-            "damage_score": restoration.damage_score,
-            "boxes": ocr.boxes[:80],
-            **parsed,
-        }
-        receipt.status = "done"
-        receipt.error_message = None
-        receipt.processed_at = datetime.utcnow()
-    except Exception as exc:  # noqa: BLE001
-        receipt.status = "failed"
-        receipt.error_message = str(exc)
-        receipt.processed_at = datetime.utcnow()
-    db.commit()
-    db.refresh(receipt)
-    return receipt
+    restored_path = folder / f"{work_id}_restaurada.png"
+    pdf_path = folder / f"{work_id}.pdf"
+    write_image(restored_path, restored["restored"])
+    build_pdf(
+        pdf_path,
+        restored_image_path=str(restored_path),
+        confidence=confidence,
+        inferred_fields=parsed["inferred_fields"],
+        merchant=parsed["merchant"],
+        rut=parsed["rut"],
+        folio=parsed["folio"],
+        issued_on=parsed["issued_on"],
+        net=parsed["net"],
+        tax=parsed["tax"],
+        total=parsed["total"],
+        items=parsed["items"],
+        lines=[{"text": line["text"], "inferred": line["inferred"]} for line in lines][:200],
+    )
+    return {
+        "restored_path": str(restored_path),
+        "pdf_path": str(pdf_path),
+        "merchant": parsed["merchant"],
+        "rut": parsed["rut"],
+        "folio": parsed["folio"],
+        "issued_on": parsed["issued_on"],
+        "net": parsed["net"],
+        "tax": parsed["tax"],
+        "total": parsed["total"],
+        "items": parsed["items"],
+        "inferred_fields": parsed["inferred_fields"],
+        "lines": [{"text": line["text"], "inferred": line["inferred"]} for line in lines][:200],
+        "confidence": confidence,
+        "damage_ratio": round(restored["damage_ratio"], 4),
+        "word_count": len(words),
+    }

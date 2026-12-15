@@ -1,30 +1,31 @@
-FROM python:3.11-slim-bookworm
+FROM python:3.12-slim-bookworm
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
-    PYTHONPATH=/app
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g; s|http://security.debian.org|https://security.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update && apt-get install -y --no-install-recommends \
         tesseract-ocr \
         tesseract-ocr-spa \
         tesseract-ocr-eng \
-        fonts-dejavu-core \
-        libglib2.0-0 \
         libgl1 \
-        libsm6 \
-        libxext6 \
-        libxrender1 \
-    && rm -rf /var/lib/apt/lists/*
+        libglib2.0-0 \
+        fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 1000 appuser \
+    && mkdir -p /data/uploads /data/models \
+    && chown -R appuser:appuser /data
 
 WORKDIR /app
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
-COPY ml ./ml
+RUN chown -R appuser:appuser /app
 
-RUN mkdir -p /data/uploads /data/models
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    UPLOAD_DIR=/data/uploads \
+    MODEL_PATH=/data/models/digit_mlp.npz
 
 EXPOSE 8000
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+ENTRYPOINT ["sh", "-c", "mkdir -p /data/uploads /data/models && chown -R appuser:appuser /data && exec runuser -u appuser -- uvicorn app.main:app --host 0.0.0.0 --port 8000"]

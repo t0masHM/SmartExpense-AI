@@ -1,182 +1,249 @@
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
-from sqlalchemy.orm import Session
+import asyncio
+import logging
+import uuid
+from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, Response
+from sqlalchemy import select
+from sqlalchemy.orm import Session, joinedload
 
 from app.auth import get_current_user
+from app.config import settings
 from app.database import get_db
 from app.models import Receipt, User
-from app.schemas import DashboardStats, ReceiptDetail, ReceiptOut
-from app.services.pipeline import process_receipt, save_upload
-from app.services.sample import render_demo_boleta
-from sqlalchemy import func
+from app.schemas import ReceiptOut, ReceiptUpdate
+from app.services.pipeline import process_receipt
+from app.services.sample_receipt import render_sample_bytes
 
-router = APIRouter(prefix="/receipts", tags=["receipts"])
+logger = logging.getLogger(__name__)
+router = APIRouter()
+MAX_BYTES = 12 * 1024 * 1024
+
+
+def sniff(data: bytes) -> str | None:
+    if data.startswith(b"%PDF-"):
+        return "pdf"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if len(data) > 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def money(value):
+    if value is None:
+        return None
+    return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def to_out(receipt: Receipt) -> ReceiptOut:
+    payload = ReceiptOut.model_validate(receipt)
+    email = receipt.owner.email if receipt.owner else None
+    return payload.model_copy(update={
+        "owner_email": email,
+        "original_is_pdf": Path(receipt.original_path).suffix.lower() == ".pdf",
+    })
+
+
+def owned(db: Session, user: User, receipt_id: int) -> Receipt:
+    receipt = db.scalar(select(Receipt).options(joinedload(Receipt.owner)).where(Receipt.id == receipt_id))
+    if receipt is None or (receipt.user_id != user.id and user.role != "admin"):
+        raise HTTPException(status_code=404, detail="Boleta no encontrada")
+    return receipt
+
+
+@router.get("/sample")
+def sample_receipt(_user: User = Depends(get_current_user)):
+    return Response(
+        content=render_sample_bytes(),
+        media_type="image/png",
+        headers={"Content-Disposition": "inline; filename=boleta-danada-ejemplo.png"},
+    )
 
 
 @router.get("", response_model=list[ReceiptOut])
-def list_receipts(
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-    q: str | None = None,
-    status: str | None = None,
-):
-    query = db.query(Receipt).filter(Receipt.owner_id == user.id)
-    if status:
-        query = query.filter(Receipt.status == status)
-    if q:
-        like = f"%{q}%"
-        query = query.filter(
-            (Receipt.merchant.ilike(like))
-            | (Receipt.rut_emisor.ilike(like))
-            | (Receipt.original_filename.ilike(like))
-            | (Receipt.folio.ilike(like))
-        )
-    return query.order_by(Receipt.created_at.desc()).all()
+def list_receipts(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    query = select(Receipt).options(joinedload(Receipt.owner)).order_by(Receipt.created_at.desc()).limit(200)
+    if user.role != "admin":
+        query = query.where(Receipt.user_id == user.id)
+    rows = db.scalars(query).unique().all()
+    return [to_out(row) for row in rows]
 
 
-@router.get("/stats", response_model=DashboardStats)
-def stats(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    base = db.query(Receipt).filter(Receipt.owner_id == user.id)
-    total = base.count()
-    processed = base.filter(Receipt.status == "done").count()
-    failed = base.filter(Receipt.status == "failed").count()
-    reconstructed = (
-        base.filter(Receipt.reconstruction_notes.isnot(None)).filter(Receipt.status == "done").count()
-    )
-    total_amount = (
-        db.query(func.coalesce(func.sum(Receipt.total_amount), 0))
-        .filter(Receipt.owner_id == user.id)
-        .scalar()
-    )
-    avg_conf = (
-        db.query(func.avg(Receipt.confidence))
-        .filter(Receipt.owner_id == user.id, Receipt.confidence.isnot(None))
-        .scalar()
-    )
-    avg_dmg = (
-        db.query(func.avg(Receipt.damage_score))
-        .filter(Receipt.owner_id == user.id, Receipt.damage_score.isnot(None))
-        .scalar()
-    )
-    return DashboardStats(
-        total_receipts=total,
-        processed=processed,
-        failed=failed,
-        reconstructed=reconstructed,
-        total_amount=float(total_amount or 0),
-        avg_confidence=float(avg_conf or 0),
-        avg_damage=float(avg_dmg or 0),
-    )
+@router.get("/summary")
+def receipt_summary(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    query = select(Receipt)
+    if user.role != "admin":
+        query = query.where(Receipt.user_id == user.id)
+    receipts = db.scalars(query).all()
+
+    today = date.today()
+    month_starts = []
+    year, month = today.year, today.month
+    for _ in range(6):
+        month_starts.append(date(year, month, 1))
+        month -= 1
+        if month == 0:
+            year -= 1
+            month = 12
+    month_starts.reverse()
+    monthly_totals = {item.isoformat()[:7]: Decimal("0") for item in month_starts}
+    category_totals: dict[str, Decimal] = {}
+    total_spent = Decimal("0")
+    total_count = 0
+
+    for receipt in receipts:
+        if receipt.total is None:
+            continue
+        amount = Decimal(str(receipt.total))
+        total_spent += amount
+        total_count += 1
+        stamp = receipt.issued_on or (receipt.created_at.date() if receipt.created_at else None)
+        if stamp:
+            month_key = stamp.strftime("%Y-%m")
+            if month_key in monthly_totals:
+                monthly_totals[month_key] += amount
+        category = receipt.category or "Sin categoría"
+        category_totals[category] = category_totals.get(category, Decimal("0")) + amount
+
+    categories = [
+        {"category": category, "total": float(amount)}
+        for category, amount in sorted(category_totals.items(), key=lambda item: item[1], reverse=True)
+    ]
+    months = [
+        {"month": month_key, "total": float(amount)}
+        for month_key, amount in monthly_totals.items()
+    ]
+    return {
+        "total": float(total_spent),
+        "receipt_count": total_count,
+        "months": months,
+        "categories": categories,
+    }
 
 
-@router.post("/upload", response_model=ReceiptOut)
-async def upload_receipt(
-    background: BackgroundTasks,
+@router.post("", response_model=ReceiptOut, status_code=201)
+async def create_receipt(
     file: UploadFile = File(...),
-    db: Session = Depends(get_db),
+    category: str = Form(default="Sin categoría", min_length=1, max_length=80),
     user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    data = await file.read()
-    if not data:
-        raise HTTPException(400, "Archivo vacío")
-    if len(data) > 12 * 1024 * 1024:
-        raise HTTPException(400, "El archivo supera 12 MB")
-    try:
-        path = save_upload(user.id, file.filename or "comprobante.jpg", data)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="El archivo está vacío")
+    if len(raw) > MAX_BYTES:
+        raise HTTPException(status_code=413, detail="El archivo supera el máximo de 12 MB")
+    kind = sniff(raw)
+    if kind is None:
+        raise HTTPException(status_code=400, detail="Formato no admitido. Use JPG, PNG, WEBP o PDF")
+
+    work_id = uuid.uuid4().hex
+    folder = Path(settings.upload_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    extension = ".jpg" if kind == "jpg" else f".{kind}"
+    original_path = folder / f"{work_id}{extension}"
+    original_path.write_bytes(raw)
+    filename = Path(file.filename or "boleta").name[:180] or "boleta"
 
     receipt = Receipt(
-        owner_id=user.id,
-        original_filename=file.filename or path.name,
-        stored_path=str(path),
-        status="pending",
+        user_id=user.id,
+        original_filename=filename,
+        original_path=str(original_path),
+        category=category.strip() or "Sin categoría",
+        status="processed",
     )
+    try:
+        result = await asyncio.to_thread(
+            process_receipt,
+            str(original_path),
+            work_id,
+            settings.upload_dir,
+            settings.model_path,
+        )
+        receipt.restored_path = result["restored_path"]
+        receipt.pdf_path = result["pdf_path"]
+        receipt.merchant = result["merchant"]
+        receipt.rut = result["rut"]
+        receipt.folio = result["folio"]
+        receipt.issued_on = result["issued_on"]
+        receipt.net = money(result["net"])
+        receipt.tax = money(result["tax"])
+        receipt.total = money(result["total"])
+        receipt.items = result["items"]
+        receipt.lines = result["lines"]
+        receipt.inferred_fields = result["inferred_fields"]
+        receipt.confidence = result["confidence"]
+        receipt.damage_ratio = result["damage_ratio"]
+    except Exception:
+        logger.exception("Fallo al reconstruir %s", filename)
+        receipt.status = "error"
+        receipt.error = "No se pudo leer la boleta. Revise que el archivo esté completo y legible."
     db.add(receipt)
     db.commit()
     db.refresh(receipt)
-    background.add_task(_run_pipeline, receipt.id)
-    return receipt
+    receipt.owner = user
+    return to_out(receipt)
 
 
-@router.post("/demo", response_model=ReceiptOut)
-def upload_demo(
-    background: BackgroundTasks,
-    db: Session = Depends(get_db),
+@router.patch("/{receipt_id}", response_model=ReceiptOut)
+def update_receipt(
+    receipt_id: int,
+    updates: ReceiptUpdate,
     user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    data = render_demo_boleta()
-    path = save_upload(user.id, "boleta_demo_capton.png", data)
-    receipt = Receipt(
-        owner_id=user.id,
-        original_filename="boleta_demo_capton.png",
-        stored_path=str(path),
-        status="pending",
-    )
-    db.add(receipt)
+    receipt = owned(db, user, receipt_id)
+    for field, value in updates.model_dump(exclude_unset=True).items():
+        setattr(receipt, field, value)
     db.commit()
     db.refresh(receipt)
-    background.add_task(_run_pipeline, receipt.id)
-    return receipt
+    receipt.owner = user if receipt.user_id == user.id else receipt.owner
+    return to_out(receipt)
 
 
-def _run_pipeline(receipt_id: int) -> None:
-    from app.database import SessionLocal
-
-    db = SessionLocal()
-    try:
-        rec = db.query(Receipt).filter(Receipt.id == receipt_id).first()
-        if rec:
-            process_receipt(db, rec)
-    finally:
-        db.close()
+@router.get("/{receipt_id}", response_model=ReceiptOut)
+def get_receipt(receipt_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return to_out(owned(db, user, receipt_id))
 
 
-@router.post("/{receipt_id}/reprocess", response_model=ReceiptOut)
-def reprocess(receipt_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    rec = db.query(Receipt).filter(Receipt.id == receipt_id, Receipt.owner_id == user.id).first()
-    if not rec:
-        raise HTTPException(404, "Comprobante no encontrado")
-    return process_receipt(db, rec)
-
-
-@router.get("/{receipt_id}", response_model=ReceiptDetail)
-def get_receipt(receipt_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    rec = db.query(Receipt).filter(Receipt.id == receipt_id, Receipt.owner_id == user.id).first()
-    if not rec:
-        raise HTTPException(404, "Comprobante no encontrado")
-    data = ReceiptDetail.model_validate(rec)
-    data.has_restored = bool(rec.restored_path)
-    data.has_mask = bool(rec.mask_path)
-    return data
+@router.get("/{receipt_id}/original")
+def download_original(receipt_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    receipt = owned(db, user, receipt_id)
+    path = Path(receipt.original_path)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="El archivo original no está disponible")
+    media_type = "application/pdf" if path.suffix.lower() == ".pdf" else None
+    filename = receipt.original_filename
+    if Path(filename).suffix.lower() != path.suffix.lower():
+        filename = f"{Path(filename).stem}{path.suffix}"
+    return FileResponse(path, media_type=media_type, filename=filename)
 
 
 @router.get("/{receipt_id}/image")
-def receipt_image(
-    receipt_id: int,
-    kind: str = "original",
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-):
-    rec = db.query(Receipt).filter(Receipt.id == receipt_id, Receipt.owner_id == user.id).first()
-    if not rec:
-        raise HTTPException(404, "Comprobante no encontrado")
-    mapping = {
-        "original": rec.stored_path,
-        "restored": rec.restored_path,
-        "mask": rec.mask_path,
-    }
-    path = mapping.get(kind)
-    if not path:
-        raise HTTPException(404, "Imagen no disponible")
+def receipt_image(receipt_id: int, kind: str = "restored", user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    receipt = owned(db, user, receipt_id)
+    path = receipt.original_path if kind == "original" else receipt.restored_path
+    if kind not in {"original", "restored"} or not path or not Path(path).exists():
+        raise HTTPException(status_code=404, detail="Imagen no disponible")
     return FileResponse(path)
 
 
+@router.get("/{receipt_id}/pdf")
+def receipt_pdf(receipt_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    receipt = owned(db, user, receipt_id)
+    if not receipt.pdf_path or not Path(receipt.pdf_path).exists():
+        raise HTTPException(status_code=404, detail="El PDF todavía no está disponible")
+    filename = f"boleta_{receipt.id}.pdf"
+    return FileResponse(receipt.pdf_path, media_type="application/pdf", filename=filename)
+
+
 @router.delete("/{receipt_id}")
-def delete_receipt(receipt_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    rec = db.query(Receipt).filter(Receipt.id == receipt_id, Receipt.owner_id == user.id).first()
-    if not rec:
-        raise HTTPException(404, "Comprobante no encontrado")
-    db.delete(rec)
-    db.commit()
-    return {"ok": True}
+def delete_receipt(receipt_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    owned(db, user, receipt_id)
+    raise HTTPException(status_code=409, detail="Las boletas archivadas y sus originales se conservan para auditoría")
